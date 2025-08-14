@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="referrer" content="origin" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>WebRTC SFU Conference - 1 на 1 звонок</title>
+    <style>
+      body {
+        margin: 0;
+        background: #121212;
+        font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
+        color: #eee;
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+        align-items: center;
+        justify-content: center;
+        overflow: hidden;
+      }
+
+      #controls {
+        margin-bottom: 20px;
+        display: flex;
+        gap: 15px;
+      }
+
+      button {
+        background: #2d2d2d;
+        border: none;
+        border-radius: 50px;
+        padding: 15px 30px;
+        font-size: 18px;
+        color: #eee;
+        cursor: pointer;
+        box-shadow: 0 4px 8px rgb(0 0 0 / 0.5);
+        transition: background-color 0.3s ease, transform 0.2s ease;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        user-select: none;
+      }
+
+      button:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+        box-shadow: none;
+      }
+
+      button:hover:not(:disabled) {
+        background: #4a90e2;
+        transform: translateY(-2px);
+      }
+
+      button svg {
+        width: 24px;
+        height: 24px;
+        fill: currentColor;
+      }
+
+      #videos {
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        gap: 20px;
+        width: 90vw;
+        max-width: 900px;
+      }
+
+      .video-container {
+        position: relative;
+        width: 45vw;
+        max-width: 420px;
+        aspect-ratio: 4 / 3;
+        background: #000;
+        border-radius: 20px;
+        overflow: hidden;
+        box-shadow: 0 0 20px #4285f4aa;
+        transition: box-shadow 0.3s ease;
+      }
+
+      .video-container.self {
+        box-shadow: 0 0 24px #34a853bb;
+      }
+
+      video {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        border-radius: 20px;
+        background: black;
+      }
+
+      .video-label {
+        position: absolute;
+        bottom: 8px;
+        left: 12px;
+        background: rgba(0, 0, 0, 0.5);
+        padding: 4px 10px;
+        border-radius: 12px;
+        font-size: 14px;
+        color: #fff;
+        user-select: none;
+        font-weight: 600;
+      }
+
+      @media (max-width: 600px) {
+        #videos {
+          flex-direction: column;
+        }
+
+        .video-container {
+          width: 90vw;
+          max-width: none;
+          aspect-ratio: 16 / 9;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="controls">
+      <button id="joinBtn" title="Присоединиться к звонку">
+        <svg viewBox="0 0 24 24">
+          <path d="M10 17l5-5-5-5v10zM19 19H5v-2h14v2z" />
+        </svg>
+        Присоединиться
+      </button>
+      <button id="leaveBtn" disabled title="Выйти из звонка">
+        <svg viewBox="0 0 24 24"><path d="M14 7v4H3v2h11v4l5-5-5-5z" /></svg>
+        Выйти
+      </button>
+    </div>
+
+    <div id="videos"></div>
+
+    <script>
+      const VIDEO_CONSTRAINTS = {
+        video: { width: 640, height: 480, frameRate: 24 },
+        audio: true,
+      };
+
+      let port = 8000;
+
+      const joinBtn = document.getElementById("joinBtn");
+      const leaveBtn = document.getElementById("leaveBtn");
+      const videosContainer = document.getElementById("videos");
+
+      let localStream;
+      let roomId = "default-room";
+      let userId = generateUserId();
+      let ws;
+      let pc;
+      let negotiationLock = false;
+      const remoteStreams = new Map();
+
+      function generateUserId() {
+        return "user-" + Math.random().toString(36).substr(2, 9);
+      }
+
+      function addVideoElement(id, stream) {
+        const container = document.createElement("div");
+        container.className = "video-container";
+        container.id = `container-${id}`;
+
+        const video = document.createElement("video");
+        video.id = `video-${id}`;
+        video.autoplay = true;
+        video.playsInline = true;
+
+        const label = document.createElement("div");
+        label.innerText = id === userId ? "You" : id;
+
+        container.appendChild(video);
+        container.appendChild(label);
+        videosContainer.appendChild(container);
+
+        video.srcObject = stream;
+      }
+
+      function removeVideoElement(id) {
+        const element = document.querySelector(`[id^="container-${id}-"]`);
+        if (element) element.remove();
+      }
+
+      async function getMediaStream() {
+        try {
+          localStream = await navigator.mediaDevices.getUserMedia(
+            VIDEO_CONSTRAINTS
+          );
+          addVideoElement(userId, localStream);
+          return true;
+        } catch (err) {
+          console.error("Error accessing media devices:", err);
+          return false;
+        }
+      }
+
+      function connectWebSocket() {
+        const wsProtocol =
+          window.location.protocol === "https:" ? "wss:" : "ws:";
+        const wsHost = window.location.hostname;
+
+        ws = new WebSocket(
+          `${wsProtocol}//${wsHost}:${port}/ws/${roomId}/${userId}`
+        );
+
+        ws.onopen = () => {
+          console.log("WebSocket connected");
+          setupPeerConnection();
+        };
+        ws.onmessage = async (event) => {
+          const message = JSON.parse(event.data);
+          console.log("Received message:", message);
+
+          try {
+            if (message.type === "offer") {
+              if (negotiationLock) {
+                console.warn("Negotiation already in progress, skipping offer");
+                return;
+              }
+              negotiationLock = true;
+            }
+
+            if (message.type === "offer") {
+              if (pc.signalingState !== "stable") {
+                console.warn(
+                  `Offer received in ${pc.signalingState} state, resetting`
+                );
+                await pc.setLocalDescription({ type: "rollback" });
+              }
+
+              await pc.setRemoteDescription(
+                new RTCSessionDescription({
+                  type: "offer",
+                  sdp: message.sdp,
+                })
+              );
+
+              const answer = await pc.createAnswer();
+              await pc.setLocalDescription(answer);
+
+              ws.send(
+                JSON.stringify({
+                  type: "answer",
+                  sdp: answer.sdp,
+                  userId: userId,
+                  targetUserId: message.userId,
+                })
+              );
+            }
+          } catch (e) {
+            console.error("Error handling message:", e);
+          } finally {
+            if (message.type === "offer") {
+              negotiationLock = false;
+            }
+          }
+        };
+
+        ws.onclose = () => {
+          console.log("WebSocket disconnected");
+          if (pc) pc.close();
+          removeVideoElement(userId);
+        };
+      }
+      function updateVideoElement(userId, stream) {
+        let videoElement = document.getElementById(`video-${userId}`);
+
+        if (!videoElement) {
+          const container = document.createElement("div");
+          container.className = "video-container";
+          container.id = `container-${userId}`;
+
+          videoElement = document.createElement("video");
+          videoElement.id = `video-${userId}`;
+          videoElement.autoplay = true;
+          videoElement.playsInline = true;
+          videoElement.muted = userId === userId; // Mute self
+
+          const label = document.createElement("div");
+          label.innerText = userId === userId ? "You" : userId;
+
+          container.appendChild(videoElement);
+          container.appendChild(label);
+          videosContainer.appendChild(container);
+        }
+
+        if (videoElement.srcObject !== stream) {
+          videoElement.srcObject = stream;
+        }
+
+        videoElement.play().catch((e) => console.error("Video play error:", e));
+      }
+
+      function setupPeerConnection() {
+        pc = new RTCPeerConnection({
+          iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+        });
+
+        localStream.getTracks().forEach((track) => {
+          pc.addTrack(track, localStream);
+        });
+
+        pc.onicecandidate = (event) => {
+          if (event.candidate) {
+            ws.send(
+              JSON.stringify({
+                type: "ice-candidate",
+                candidate: {
+                  candidate: event.candidate.candidate,
+                  sdpMid: event.candidate.sdpMid,
+                  sdpMLineIndex: event.candidate.sdpMLineIndex,
+                },
+                userId: userId,
+              })
+            );
+          }
+        };
+
+        pc.ontrack = (event) => {
+          console.log("Track event received", event);
+
+          if (!event.streams || event.streams.length === 0) return;
+
+          const stream = event.streams[0];
+          const streamId = stream.id;
+
+          const userIdFromStream = streamId.split("_")[0];
+
+          if (!userIdFromStream || userIdFromStream === userId) return;
+
+          if (!remoteStreams.has(userIdFromStream)) {
+            remoteStreams.set(userIdFromStream, new MediaStream());
+          }
+
+          const userStream = remoteStreams.get(userIdFromStream);
+          event.track.onunmute = () => {
+            if (!userStream.getTracks().includes(event.track)) {
+              userStream.addTrack(event.track);
+            }
+            updateVideoElement(userIdFromStream, userStream);
+          };
+        };
+
+        createOffer();
+      }
+
+      async function createOffer() {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+
+        ws.send(
+          JSON.stringify({
+            type: "offer",
+            sdp: offer.sdp,
+            userId: userId,
+          })
+        );
+      }
+
+      async function joinRoom() {
+        if (await getMediaStream()) {
+          connectWebSocket();
+          joinBtn.disabled = true;
+          leaveBtn.disabled = false;
+        }
+      }
+
+      function leaveRoom() {
+        if (ws) ws.close();
+        if (pc) pc.close();
+        if (localStream) {
+          localStream.getTracks().forEach((track) => track.stop());
+        }
+        removeVideoElement(userId);
+
+        joinBtn.disabled = false;
+        leaveBtn.disabled = true;
+      }
+
+      joinBtn.addEventListener("click", joinRoom);
+      leaveBtn.addEventListener("click", leaveRoom);
+    </script>
+  </body>
+</html>
